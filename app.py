@@ -1,10 +1,14 @@
 import streamlit as st
+from streamlit_autorefresh import st_autorefresh
 import requests
 import pandas as pd
 import math
 import time
 
 st.set_page_config(page_title="Smart Fleet Dashboard", layout="wide")
+
+# Auto-refresh every 5 seconds for live updates
+st_autorefresh(interval=5000, limit=None, key="fleet_autorefresh")
 
 # ── Firebase config ────────────────────────────────────────────────────────────
 FIREBASE_BASE = st.secrets.get(
@@ -319,3 +323,4 @@ else:
     st.subheader("Recent Records")
     display_cols = [c for c in ['datetime', 'lat', 'lon', 'gps_speed', 'speed', 'rpm', 'fuel', 'engine'] if c in history.columns]
     st.dataframe(history[display_cols].tail(20), use_container_width=True)
+
