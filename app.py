@@ -38,8 +38,9 @@ ROUTE_WAYPOINTS = [
 
 ROUTE_CORRIDOR_METERS = 200
 END_POINT_BUFFER_METERS = 150
+SOFT_ML_DISTANCE_METERS = 60
 FUEL_DROP_THRESHOLD = 3.0
-ML_ANOMALY_STREAK = 2
+ML_ANOMALY_STREAK = 3
 
 
 def haversine(lat1, lon1, lat2, lon2):
@@ -139,15 +140,14 @@ def save_trip_status(status):
 def train_route_model():
     normal_samples = []
     for i, (lat, lon) in enumerate(ROUTE_WAYPOINTS):
-        speed = 18 + (i % 5) * 4
-        dist_to_route = 0.0
         dist_to_dest = haversine(lat, lon, ROUTE_END[0], ROUTE_END[1])
         progress = i / max(1, (len(ROUTE_WAYPOINTS) - 1))
-        normal_samples.append([dist_to_route, dist_to_dest, progress, speed])
-        normal_samples.append([5.0, dist_to_dest, progress, speed + 2])
-        normal_samples.append([12.0, dist_to_dest, progress, max(0, speed - 2)])
+        base_speed = 18 + (i % 5) * 4
+        for dist_route in [0.0, 3.0, 8.0, 15.0, 25.0]:
+            for speed in [max(0, base_speed - 4), base_speed, base_speed + 4]:
+                normal_samples.append([dist_route, dist_to_dest, progress, speed])
     df = pd.DataFrame(normal_samples, columns=["dist_route", "dist_dest", "progress", "speed"])
-    model = IsolationForest(contamination=0.15, random_state=42)
+    model = IsolationForest(contamination=0.05, random_state=42)
     model.fit(df)
     return model
 
@@ -195,36 +195,45 @@ def detect_route_deviation_ml(live, trip_status, model):
     updated = dict(trip_status)
     anomaly_count = int(updated.get("ml_anomaly_count", 0))
 
-    off_route_by_rule = route_dist > ROUTE_CORRIDOR_METERS
-    off_route_by_ml = pred == -1
+    hard_rule_breach = route_dist > ROUTE_CORRIDOR_METERS
+    soft_ml_breach = (pred == -1 and route_dist > SOFT_ML_DISTANCE_METERS)
 
-    if off_route_by_rule or off_route_by_ml:
+    if hard_rule_breach or soft_ml_breach:
         anomaly_count += 1
     else:
         anomaly_count = 0
-
     updated["ml_anomaly_count"] = anomaly_count
 
-    if anomaly_count >= ML_ANOMALY_STREAK and not updated.get("route_deviation_detected", False):
+    just_detected = False
+    if hard_rule_breach and not updated.get("route_deviation_detected", False):
         updated["route_deviation_detected"] = True
         updated["route_deviation_at"] = int(time.time())
         updated["route_deviation_distance"] = route_dist
-        updated["route_deviation_reason"] = "Isolation Forest anomaly + route corridor breach" if off_route_by_rule else "Isolation Forest route anomaly"
-        save_trip_status(updated)
-
-    if updated.get("route_deviation_detected", False):
-        msg = f"Deviation detected during this trip. Current distance from route: {route_dist:.0f} m"
-        if anomaly_count > 0 and not off_route_by_rule and not off_route_by_ml:
-            msg += " | vehicle has partially returned near route"
-        save_trip_status(updated)
-        return True, msg, route_dist, False, updated
+        updated["route_deviation_reason"] = "Route corridor breached"
+        just_detected = True
+    elif soft_ml_breach and anomaly_count >= ML_ANOMALY_STREAK and not updated.get("route_deviation_detected", False):
+        updated["route_deviation_detected"] = True
+        updated["route_deviation_at"] = int(time.time())
+        updated["route_deviation_distance"] = route_dist
+        updated["route_deviation_reason"] = "ML anomaly streak with meaningful route offset"
+        just_detected = True
 
     save_trip_status(updated)
-    return False, f"On route — {route_dist:.0f} m from route center line", route_dist, False, updated
+
+    if updated.get("route_deviation_detected", False):
+        if hard_rule_breach:
+            msg = f"Vehicle is currently off-route by {route_dist:.0f} m"
+        elif just_detected:
+            msg = f"Route deviation detected by ML. Current route offset: {route_dist:.0f} m"
+        else:
+            msg = "Deviation occurred earlier in this trip, but vehicle is currently back near the route"
+        return True, msg, route_dist, False, updated
+
+    return False, f"On route — current distance from route: {route_dist:.0f} m", route_dist, False, updated
 
 
 st.title("Smart Fleet Dashboard")
-st.caption("ESP32 + GPS + OBD + Firebase + ML-based route deviation")
+st.caption("ESP32 + GPS + OBD + Firebase + Hybrid ML route deviation")
 
 live = load_live()
 history = load_history()
@@ -237,7 +246,6 @@ if not live:
 
 st.subheader("Route Monitoring Control")
 col_btn1, col_btn2, col_btn3 = st.columns([1, 1, 2])
-
 with col_btn1:
     if st.button("Start Route Monitoring"):
         new_status = {
@@ -256,7 +264,6 @@ with col_btn1:
         save_trip_status(new_status)
         st.success("Route deviation monitoring started")
         st.rerun()
-
 with col_btn2:
     if st.button("Reset Route Monitoring"):
         new_status = {
@@ -275,7 +282,6 @@ with col_btn2:
         save_trip_status(new_status)
         st.warning("Route monitoring reset")
         st.rerun()
-
 with col_btn3:
     if trip_status.get("route_monitoring_active", False):
         st.info("Route monitoring is ACTIVE")
@@ -285,9 +291,10 @@ with col_btn3:
         st.info("Route monitoring is not active")
 
 st.write(f"**ML model:** Isolation Forest")
-st.write(f"**Route corridor threshold:** {ROUTE_CORRIDOR_METERS} meters")
-st.write(f"**Destination buffer:** {END_POINT_BUFFER_METERS} meters")
-st.write(f"**Consecutive anomaly points needed:** {ML_ANOMALY_STREAK}")
+st.write(f"**Hard route threshold:** {ROUTE_CORRIDOR_METERS} m")
+st.write(f"**Soft ML offset threshold:** {SOFT_ML_DISTANCE_METERS} m")
+st.write(f"**ML streak required:** {ML_ANOMALY_STREAK}")
+st.write(f"**Destination buffer:** {END_POINT_BUFFER_METERS} m")
 
 fuel_alert, fuel_msg = detect_fuel_theft(history)
 route_alert, route_msg, route_dist, reached_end, trip_status = detect_route_deviation_ml(live, trip_status, model)
@@ -340,7 +347,7 @@ with col_m2:
     st.write(f"**Route Start:** {ROUTE_START}")
     st.write(f"**Route End:** {ROUTE_END}")
     if route_dist is not None:
-        st.write(f"**Distance from route:** {route_dist:.0f} m")
+        st.write(f"**Current distance from route:** {route_dist:.0f} m")
     end_dist = haversine(lat, lon, ROUTE_END[0], ROUTE_END[1]) if (lat != 0 or lon != 0) else None
     if end_dist is not None:
         st.write(f"**Distance to destination:** {end_dist:.0f} m")
@@ -366,3 +373,4 @@ else:
     st.subheader("Recent Records")
     display_cols = [c for c in ['datetime', 'lat', 'lon', 'gps_speed', 'speed', 'rpm', 'fuel', 'engine'] if c in history.columns]
     st.dataframe(history[display_cols].tail(20), use_container_width=True)
+
